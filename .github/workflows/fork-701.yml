@@ -1,0 +1,52 @@
+name: fork-701
+on:
+  push:
+    branches: ['ci/701-*']
+permissions:
+  contents: read
+jobs:
+  windows:
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27'
+      - name: Tests in winfocus
+        shell: bash
+        run: |
+          git log --oneline -3 -- internal/winfocus/winfocus_windows.go
+          go test -count=1 -v -race ./internal/winfocus
+      - name: Sessions started from Explorer
+        if: always()
+        shell: powershell
+        run: |
+          go test -c -o "$env:RUNNER_TEMP\p701.exe" ./internal/winfocus
+          go test -c -o "$env:RUNNER_TEMP\p701n.exe" ./internal/notifier
+          "Windows Terminal $((Get-AppxPackage Microsoft.WindowsTerminal).Version)"
+          New-Item -ItemType Directory "$env:RUNNER_TEMP\proj701" | Out-Null
+          Set-Content "$env:RUNNER_TEMP\p701.cmd" "@echo off`r`ntitle %P701_TITLE%`r`n`"%P701_EXE%`" -test.run ^TestP701$ > nul 2>&1`r`n" -Encoding ascii
+          $key = 'HKCU:\Console\%%Startup'; New-Item $key -Force | Out-Null
+          $conhost  = @('{B23D10C0-E52E-411E-9D5B-C09FDF709C7D}', '{B23D10C0-E52E-411E-9D5B-C09FDF709C7D}')
+          $terminal = @('{2EACA947-7F5F-4CFA-BA87-8F7FBEEFBE69}', '{E12CFF52-A866-4C77-9A90-F570A7AA2C6B}')
+          $env:P701 = 'launch'; $env:P701_CMD = "$env:RUNNER_TEMP\p701.cmd"; $env:P701_NOTIFIER = "$env:RUNNER_TEMP\p701n.exe"
+          Set-Location "$env:RUNNER_TEMP\proj701"
+          foreach ($s in @(@('nowindow', $conhost, 'Plan a trip'), @('conhost', $conhost, 'Plan a trip'), @('terminal', $terminal, 'Plan a trip'), @('terminal-folder-title', $terminal, 'proj701'))) {
+            Set-ItemProperty $key DelegationConsole $s[1][0]; Set-ItemProperty $key DelegationTerminal $s[1][1]
+            $env:P701_KIND = $s[0]; $env:P701_TITLE = $s[2]; $env:P701_OUT = "$env:RUNNER_TEMP\out-$($s[0]).txt"
+            Write-Host "######## $($s[0]), title '$($s[2])'"
+            & "$env:RUNNER_TEMP\p701.exe" '-test.run' '^TestP701$' '-test.timeout' '90s'
+          }
+          exit 0
+      - name: Notifier tests, vet, fmt, build
+        if: ${{ always() && contains(github.ref, 'green') }}
+        shell: bash
+        run: |
+          go test -count=1 -v -race -run 'TestContextWindowsLocality|TestPidFocused|TestTerminalHasFocus' ./internal/notifier
+          go test -count=1 -race ./internal/notifier
+          go vet ./...
+          test -z "$(go fmt ./...)" && echo "fmt clean"
+          go build ./... && echo "build ok"
