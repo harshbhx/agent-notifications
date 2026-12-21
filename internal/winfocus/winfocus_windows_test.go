@@ -4,8 +4,12 @@ package winfocus
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
+
+	"golang.org/x/sys/windows"
 )
 
 func TestFocusHandlerExecutablePrefersSibling(t *testing.T) {
@@ -70,5 +74,35 @@ func TestWindowForPIDFallsBackToFirstTitledWindow(t *testing.T) {
 	got := windowForPID(list, pid, "", 0)
 	if got != 21 {
 		t.Errorf("windowForPID = %d, want 21 (first titled window)", got)
+	}
+}
+
+// A session started from Explorer has the process that owns the desktop as an
+// ancestor. The child below has no window of its own, so nothing should be
+// captured for it.
+func TestCaptureFocusContextIgnoresExplorer(t *testing.T) {
+	const childEnv = "WINFOCUS_TEST_EXPLORER_CHILD"
+	if os.Getenv(childEnv) != "" {
+		if ctx, _ := CaptureFocusContext(`C:\src\project-a`); ctx.HWND != 0 {
+			t.Fatalf("captured %+v, want no window", ctx)
+		}
+		return
+	}
+
+	shell, _, _ := procGetShellWindow.Call()
+	if shell == 0 {
+		t.Skip("no Explorer desktop in this session")
+	}
+	explorer, err := windows.OpenProcess(windows.PROCESS_CREATE_PROCESS|windows.PROCESS_DUP_HANDLE, false, pidForWindow(shell))
+	if err != nil {
+		t.Skipf("cannot start a child of Explorer: %v", err)
+	}
+	defer windows.CloseHandle(explorer)
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestCaptureFocusContextIgnoresExplorer$")
+	cmd.Env = append(os.Environ(), childEnv+"=1")
+	cmd.SysProcAttr = &syscall.SysProcAttr{ParentProcess: syscall.Handle(explorer), CreationFlags: windows.CREATE_NO_WINDOW}
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
 	}
 }
