@@ -24,6 +24,8 @@ var (
 	procGetWindow                = user32.NewProc("GetWindow")
 	procGetWindowTextW           = user32.NewProc("GetWindowTextW")
 	procGetWindowTextLengthW     = user32.NewProc("GetWindowTextLengthW")
+	procGetClassNameW            = user32.NewProc("GetClassNameW")
+	procGetShellWindow           = user32.NewProc("GetShellWindow")
 	procShowWindow               = user32.NewProc("ShowWindow")
 	procIsIconic                 = user32.NewProc("IsIconic")
 	procSetForegroundWindow      = user32.NewProc("SetForegroundWindow")
@@ -41,9 +43,13 @@ var (
 const (
 	gwOwner   = 4 // GW_OWNER
 	swRestore = 9 // SW_RESTORE
+
+	// pseudoConsoleClass is the window class of a ConPTY session's console window.
+	pseudoConsoleClass = "PseudoConsoleWindow"
 )
 
-// winInfo is a snapshot of one visible, owner-less top-level window.
+// winInfo is a snapshot of one window a click can raise, and the process it was
+// found through (see hostWindow).
 type winInfo struct {
 	hwnd  uintptr
 	pid   uint32
@@ -73,25 +79,50 @@ func parentMap() map[uint32]uint32 {
 	return out
 }
 
-// enumTopLevelWindows snapshots every visible, owner-less top-level window with
-// its owning PID and title. EnumWindows only walks top-level windows; the
-// owner-less filter drops tool windows and dialogs, keeping main app windows.
+// enumTopLevelWindows snapshots every visible window that can host a session,
+// with its PID and title. EnumWindows only walks top-level windows; hostWindow
+// picks the ones worth raising.
 func enumTopLevelWindows() []winInfo {
 	var list []winInfo
+	shell, _, _ := procGetShellWindow.Call()
+	shellPID := pidForWindow(shell)
 	cb := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
-		if v, _, _ := procIsWindowVisible.Call(hwnd); v == 0 {
+		pid := pidForWindow(hwnd)
+		owner, _, _ := procGetWindow.Call(hwnd, gwOwner)
+		host := hostWindow(hwnd, owner, windowClass(hwnd), pid, shellPID)
+		if v, _, _ := procIsWindowVisible.Call(host); v == 0 {
 			return 1 // keep enumerating
 		}
-		if owner, _, _ := procGetWindow.Call(hwnd, gwOwner); owner != 0 {
-			return 1
-		}
-		var pid uint32
-		procGetWindowThreadProcessId.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
-		list = append(list, winInfo{hwnd: hwnd, pid: pid, title: windowText(hwnd)})
+		list = append(list, winInfo{hwnd: host, pid: pid, title: windowText(host)})
 		return 1
 	})
 	procEnumWindows.Call(cb, 0)
 	return list
+}
+
+// hostWindow returns the window to raise for a session found through hwnd, or 0
+// if hwnd cannot lead to one.
+//
+// Explorer (shellPID) is an ancestor of everything started from it, but its
+// windows are the desktop, the taskbar and folders. When Windows Terminal takes
+// over such a session as the default terminal, it is not an ancestor. The
+// session's pseudo console window still leads to it: that window reports the
+// shell's PID and is owned by the terminal window. Other owned windows are tool
+// windows and dialogs.
+func hostWindow(hwnd, owner uintptr, class string, pid, shellPID uint32) uintptr {
+	if class == pseudoConsoleClass {
+		return owner
+	}
+	if owner != 0 || pid == shellPID {
+		return 0
+	}
+	return hwnd
+}
+
+func windowClass(hwnd uintptr) string {
+	var buf [256]uint16 // the longest class name Windows allows
+	procGetClassNameW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
+	return windows.UTF16ToString(buf[:])
 }
 
 func windowText(hwnd uintptr) string {
@@ -214,7 +245,7 @@ func captureFocusContext(cwd, warpURL string) (FocusContext, bool) {
 
 		if hwnd := windowForPID(list, pid, folder, fg); hwnd != 0 {
 			ctx.HWND = int64(hwnd)
-			ctx.PID = pid
+			ctx.PID = pidForWindow(hwnd) // the terminal's, when found through its pseudo console
 			ctx.Title = windowText(hwnd)
 			return ctx, true
 		}
