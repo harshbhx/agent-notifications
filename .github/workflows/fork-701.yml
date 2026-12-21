@@ -1,0 +1,70 @@
+name: fork-701
+on:
+  push:
+    branches: ['ci/701-*']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-2025
+    timeout-minutes: 20
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.27'
+      - name: Build the probe
+        shell: bash
+        run: |
+          go vet ./internal/winfocus
+          go test -c -o "$RUNNER_TEMP/p701.exe" ./internal/winfocus
+      - name: Desktop and Windows Terminal
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          (Get-CimInstance Win32_OperatingSystem | ForEach-Object { "$($_.Caption) $($_.BuildNumber)" })
+          Get-Process explorer -ErrorAction SilentlyContinue | Format-Table Name, Id, SessionId
+          $wt = Get-AppxPackage Microsoft.WindowsTerminal
+          if (-not $wt) {
+            $d = Join-Path $env:RUNNER_TEMP wt; New-Item -ItemType Directory $d | Out-Null
+            gh release download -R microsoft/terminal -p '*PreinstallKit.zip' -D $d
+            Get-ChildItem $d -Filter *.zip | Select-Object -First 1 | ForEach-Object { Expand-Archive $_.FullName "$d\kit" }
+            $deps = Get-ChildItem "$d\kit" -Recurse -Filter *.appx | Where-Object { $_.Name -match 'x64' } | ForEach-Object FullName
+            $bundle = Get-ChildItem "$d\kit" -Recurse -Filter *.msixbundle | Select-Object -First 1
+            Add-AppxPackage -Path $bundle.FullName -DependencyPath $deps
+            $wt = Get-AppxPackage Microsoft.WindowsTerminal
+          }
+          "Windows Terminal: $($wt.Version) $($wt.Status)"
+          New-Item -ItemType Directory "$env:RUNNER_TEMP\proj701" | Out-Null
+          Set-Content "$env:RUNNER_TEMP\p701.cmd" "@echo off`r`ntitle Plan a trip`r`n`"%P701_EXE%`" -test.run ^TestP701$ > nul 2>&1`r`n" -Encoding ascii
+          Get-Content "$env:RUNNER_TEMP\p701.cmd"
+      - name: Run each session kind
+        if: always()
+        shell: powershell
+        working-directory: ${{ runner.temp }}
+        run: |
+          $key = 'HKCU:\Console\%%Startup'
+          New-Item $key -Force | Out-Null
+          $kinds = [ordered]@{
+            nowindow = $null
+            conhost  = @('{B23D10C0-E52E-411E-9D5B-C09FDF709C7D}', '{B23D10C0-E52E-411E-9D5B-C09FDF709C7D}')
+            terminal = @('{2EACA947-7F5F-4CFA-BA87-8F7FBEEFBE69}', '{E12CFF52-A866-4C77-9A90-F570A7AA2C6B}')
+          }
+          $env:P701 = 'launch'; $env:P701_CMD = "$env:RUNNER_TEMP\p701.cmd"
+          Set-Location "$env:RUNNER_TEMP\proj701"
+          foreach ($k in $kinds.Keys) {
+            Write-Host "################ $k"
+            if ($kinds[$k]) {
+              Set-ItemProperty $key DelegationConsole $kinds[$k][0]
+              Set-ItemProperty $key DelegationTerminal $kinds[$k][1]
+            }
+            $env:P701_KIND = $k; $env:P701_OUT = "$env:RUNNER_TEMP\out-$k.txt"
+            & "$env:RUNNER_TEMP\p701.exe" '-test.run' '^TestP701$' '-test.v' '-test.timeout' '90s'
+            Write-Host "exit $LASTEXITCODE"
+          }
+          exit 0
